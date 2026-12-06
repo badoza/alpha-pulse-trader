@@ -1,0 +1,69 @@
+name: Alpha Pulse Automated Market Scanner
+
+on:
+  schedule:
+    # Mon-Fri: 09:45 IST (04:15 UTC), 13:30 IST (08:00 UTC), 15:10 IST (09:40 UTC)
+    - cron: "15 4 * * 1-5"
+    - cron: "0 8 * * 1-5"
+    - cron: "40 9 * * 1-5"
+    # Sunday Weekly Digest: 18:00 IST (12:30 UTC)
+    - cron: "30 12 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Scan mode (daily or weekly)"
+        required: true
+        default: "daily"
+        type: choice
+        options:
+          - daily
+          - weekly
+
+permissions:
+  contents: write
+
+jobs:
+  scan-market:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Execute Market Scanner
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          ALERT_TO_EMAIL: ${{ secrets.ALERT_TO_EMAIL }}
+          WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+          CALLMEBOT_API_KEY: ${{ secrets.CALLMEBOT_API_KEY }}
+          WHATSAPP_WEBHOOK_URL: ${{ secrets.WHATSAPP_WEBHOOK_URL }}
+          WHATSAPP_WEBHOOK_TOKEN: ${{ secrets.WHATSAPP_WEBHOOK_TOKEN }}
+          CAPITAL_INR: ${{ secrets.CAPITAL_INR || '10000' }}
+          MAX_RISK_PER_TRADE_PCT: ${{ secrets.MAX_RISK_PER_TRADE_PCT || '2.0' }}
+        run: |
+          DAY_OF_WEEK=$(date -u +%u)
+          if [ "${{ github.event.inputs.mode }}" == "weekly" ] || [ "$DAY_OF_WEEK" == "7" ]; then
+            python main.py --mode weekly
+          else
+            python main.py --mode daily
+          fi
+
+      - name: Persist deduplication state
+        run: |
+          if [ -f alerts_history.json ]; then
+            git config user.name "alpha-pulse-bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add alerts_history.json
+            git diff --staged --quiet || git commit -m "chore: update alert history" && git push
+          fi
