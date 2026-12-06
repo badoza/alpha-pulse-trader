@@ -1,3 +1,4 @@
+import os
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -13,45 +14,51 @@ from config import (
     WHATSAPP_WEBHOOK_URL,
 )
 
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-def _currency(ticker: str) -> str:
-    return "₹" if ticker.endswith((".NS", ".BO")) else "$"
 
-
-def format_whatsapp_text(signals: list[dict], mode: str) -> str:
-    lines = [f"*ALPHA PULSE ({mode.upper()} SCAN)*", ""]
-    for s in signals:
-        t, f, ai = s["tech"], s["fund"], s["ai"]
-        cur = _currency(t["ticker"])
-        verdict = ai["verdict"]
-        emoji = "🟢" if "BUY" in verdict else ("🔴" if "SELL" in verdict else "🟡")
-
-        lines.append(f"{emoji} *{verdict}* | {f['company_name']} ({t['ticker']})")
-        lines.append(f"Price: {cur}{t['price']} ({t['change_pct']:+}%) | Score: {s['combined_score']}")
-        lines.append(f"Weekly: {t['weekly_trend']} | RSI: {t['rsi14']} | Vol: {t['rel_vol']}x")
-
-        if "BUY" in verdict:
-            bp = t["buy_plan"]
-            lines.append(
-                f"Plan: Entry {cur}{bp['entry']} | SL {cur}{bp['stop_loss']} | Target {cur}{bp['target']} | Qty: {bp['suggested_qty']}"
-            )
-        elif "SELL" in verdict:
-            sp = t["sell_plan"]
-            lines.append(
-                f"Plan: Exit/Short {cur}{sp['exit_or_short']} | SL {cur}{sp['stop_loss']} | Target {cur}{sp['target']}"
-            )
-
-        if f["earnings_warning"]:
-            lines.append("⚠️ *EARNINGS ALERT:* Results within 3 days - size carefully!")
-        lines.append(f"AI Thesis: {ai['catalyst_summary']}")
-        lines.append(f"Risk: {ai['key_risk']}")
-        lines.append("-" * 28)
-
+def format_intraday_alert(nifty: dict, picks: list[dict]) -> str:
+    lines = [
+        f"⚡ *ALPHA PULSE INTRADAY SCAN*",
+        f"NIFTY 50: {nifty.get('nifty_price', 'N/A')} ({nifty.get('change_pct', 0):+}%) | Regime: *{nifty['regime']}*",
+        "",
+    ]
+    for p in picks:
+        icon = "🟢" if "BUY" in p["signal"] else "🔴"
+        lines.extend(
+            [
+                f"{icon} *{p['signal']} — {p['ticker']}* (Kite NSE)",
+                f"Price: ₹{p['price']} ({p['day_chg_pct']:+}%) | VWAP: ₹{p['vwap']} | RSI: {p['rsi']} | Vol: {p['rel_vol']}x",
+                f"🎯 Entry: ₹{p['entry']} | 🛑 Strict SL: ₹{p['stop_loss']}",
+                f"💰 T1 (1.5R): ₹{p['target_1']} | T2 (2.5R): ₹{p['target_2']}",
+                f"🛡️ Safe Qty: {p['safe_qty']} shares (Max Risk: ₹{p['max_risk_inr']})",
+                f"Why: {', '.join(p['reasons'])}",
+                f"Candle: {p['candle_time']}",
+                "-" * 26,
+            ]
+        )
+    lines.append("⚠️ Place SL order on Kite immediately after entry. Square off before 3:15 PM IST.")
     return "\n".join(lines)
 
 
+def send_telegram(message: str) -> None:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        print("[Telegram] Skipped (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set).")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        r = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"},
+            timeout=15,
+        )
+        print(f"[Telegram] HTTP {r.status_code}")
+    except Exception as exc:
+        print(f"[Telegram Error] {exc}")
+
+
 def send_whatsapp(message: str) -> None:
-    # Option A: Custom Webhook (Self-hosted WhatsApp gateway / Meta Cloud API proxy)
     if WHATSAPP_WEBHOOK_URL:
         headers = {"Content-Type": "application/json"}
         if WHATSAPP_WEBHOOK_TOKEN:
@@ -68,85 +75,39 @@ def send_whatsapp(message: str) -> None:
         except Exception as exc:
             print(f"[WhatsApp Webhook Error] {exc}")
 
-    # Option B: Free CallMeBot Personal WhatsApp API
     if WHATSAPP_PHONE and CALLMEBOT_API_KEY:
-        # CallMeBot works best under ~1800 chars per message; chunk if needed
-        chunks = [message[i : i + 1500] for i in range(0, len(message), 1500)]
-        for chunk in chunks:
-            url = (
-                f"https://api.callmebot.com/whatsapp.php"
-                f"?phone={WHATSAPP_PHONE}&text={quote_plus(chunk)}&apikey={CALLMEBOT_API_KEY}"
-            )
-            try:
-                r = requests.get(url, timeout=15)
-                print(f"[WhatsApp CallMeBot] HTTP {r.status_code}")
-            except Exception as exc:
-                print(f"[WhatsApp CallMeBot Error] {exc}")
-
-
-def send_email(signals: list[dict], mode: str) -> None:
-    if not (SMTP_EMAIL and SMTP_APP_PASSWORD and ALERT_TO_EMAIL):
-        print("[Email] Skipped (SMTP credentials not configured).")
-        return
-
-    cards = []
-    for s in signals:
-        t, f, ai = s["tech"], s["fund"], s["ai"]
-        cur = _currency(t["ticker"])
-        verdict = ai["verdict"]
-        color = "#137333" if "BUY" in verdict else ("#c5221f" if "SELL" in verdict else "#b06000")
-
-        plan_html = ""
-        if "BUY" in verdict:
-            bp = t["buy_plan"]
-            plan_html = (
-                f"<b>Entry:</b> {cur}{bp['entry']} &nbsp;|&nbsp; "
-                f"<b>Stop-Loss:</b> {cur}{bp['stop_loss']} &nbsp;|&nbsp; "
-                f"<b>Target (1:2 RR):</b> {cur}{bp['target']} &nbsp;|&nbsp; "
-                f"<b>Max Safe Qty:</b> {bp['suggested_qty']}"
-            )
-        elif "SELL" in verdict:
-            sp = t["sell_plan"]
-            plan_html = (
-                f"<b>Exit/Short:</b> {cur}{sp['exit_or_short']} &nbsp;|&nbsp; "
-                f"<b>Stop-Loss:</b> {cur}{sp['stop_loss']} &nbsp;|&nbsp; "
-                f"<b>Target:</b> {cur}{sp['target']}"
-            )
-
-        events_str = ", ".join(f["upcoming_events"]) if f["upcoming_events"] else "None scheduled"
-        cards.append(
-            f"""
-            <div style="border-left:5px solid {color}; padding:12px 16px; margin-bottom:16px; background:#f8f9fa; border-radius:6px;">
-              <h3 style="margin:0 0 6px 0; color:{color};">{verdict} ({ai['confidence']}) — {f['company_name']} [{t['ticker']}]</h3>
-              <p style="margin:4px 0;"><b>Price:</b> {cur}{t['price']} ({t['change_pct']:+}%) | <b>Score:</b> {s['combined_score']} | <b>Weekly Trend:</b> {t['weekly_trend']} | <b>RSI:</b> {t['rsi14']}</p>
-              <p style="margin:4px 0;">{plan_html}</p>
-              <p style="margin:4px 0;"><b>Fundamentals:</b> P/E {f['pe_ratio']} | ROE {f['roe_pct']}% | Rev Growth {f['revenue_growth_pct']}% | D/E {f['debt_to_equity']}</p>
-              <p style="margin:4px 0;"><b>Upcoming Events:</b> {events_str}</p>
-              <p style="margin:6px 0 2px 0;"><b>AI Research Note:</b> {ai['catalyst_summary']}</p>
-              <p style="margin:2px 0; color:#5f6368;"><b>Key Risk:</b> {ai['key_risk']}</p>
-            </div>
-            """
+        url = (
+            f"https://api.callmebot.com/whatsapp.php"
+            f"?phone={WHATSAPP_PHONE}&text={quote_plus(message[:1500])}&apikey={CALLMEBOT_API_KEY}"
         )
+        try:
+            r = requests.get(url, timeout=15)
+            print(f"[WhatsApp CallMeBot] HTTP {r.status_code}")
+        except Exception as exc:
+            print(f"[WhatsApp CallMeBot Error] {exc}")
 
-    html_body = f"""
-    <html><body style="font-family: Arial, sans-serif; color:#202124;">
-      <h2>Alpha Pulse Market Scan ({mode.upper()})</h2>
-      {''.join(cards)}
-      <p style="font-size:12px; color:#5f6368;">Automated personal decision-support alert. Verify liquidity, broker margins, and risk limits before executing trades.</p>
-    </body></html>
-    """
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"[Alpha Pulse] {len(signals)} Actionable Signal(s) — {mode.upper()}"
+def send_plain_email(subject: str, body: str) -> None:
+    if not (SMTP_EMAIL and SMTP_APP_PASSWORD and ALERT_TO_EMAIL):
+        print("[Email] Skipped (SMTP credentials not set).")
+        return
+    msg = MIMEMultipart()
+    msg["Subject"] = subject
     msg["From"] = SMTP_EMAIL
     msg["To"] = ALERT_TO_EMAIL
-    msg.attach(MIMEText(format_whatsapp_text(signals, mode), "plain"))
-    msg.attach(MIMEText(html_body, "html"))
-
+    msg.attach(MIMEText(body, "plain"))
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
             server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
             server.sendmail(SMTP_EMAIL, [ALERT_TO_EMAIL], msg.as_string())
-        print("[Email] Alert sent successfully.")
+        print("[Email] Sent successfully.")
     except Exception as exc:
         print(f"[Email Error] {exc}")
+
+
+def broadcast_intraday(nifty: dict, picks: list[dict]) -> None:
+    text = format_intraday_alert(nifty, picks)
+    print("\n" + text)
+    send_telegram(text)
+    send_whatsapp(text)
+    send_plain_email(f"[Alpha Pulse] {len(picks)} Intraday Setup(s) | NIFTY {nifty['regime']}", text)
